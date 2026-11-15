@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <wlanapi.h>
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <set>
@@ -43,6 +44,7 @@ public:
     void tick(bool force_scan = false);
     bool available() const;
     size_t global_profile_count() const;
+    size_t tombstone_count() const;
 
 private:
     bool enumerate_local(std::vector<WifiProfileRecord>& profiles);
@@ -54,6 +56,11 @@ private:
     bool save_metadata();
     bool propagate();
     bool set_profile_on_interface(const GUID& interface_guid, const WifiGlobalProfile& profile);
+    bool load_tombstones();
+    bool prune_tombstoned_global();
+    bool enforce_tombstones();
+    bool is_tombstoned(const std::wstring& hash) const;
+    void remove_pending_for(const std::wstring& hash);
     void notification(const WLAN_NOTIFICATION_DATA* data);
     static void WINAPI notification_callback(PWLAN_NOTIFICATION_DATA data, PVOID context);
     static std::wstring stable_identity(const std::wstring& name, const std::wstring& xml);
@@ -68,7 +75,9 @@ private:
     std::filesystem::path storage_;
     std::filesystem::path profiles_dir_;
     std::filesystem::path pending_dir_;
+    std::filesystem::path tombstones_dir_;
     std::map<std::wstring, WifiGlobalProfile> global_profiles_;
+    std::map<std::wstring, uint64_t> tombstones_;
     std::set<std::wstring> known_interface_guids_;
     std::atomic<bool> dirty_{true};
     std::atomic<bool> propagate_pending_{true};

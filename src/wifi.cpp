@@ -1,6 +1,9 @@
 #include "wifi.h"
 
 #include <bcrypt.h>
+#include <cstdlib>
+#include <cwctype>
+#include <ctime>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
@@ -83,6 +86,7 @@ bool WifiSyncManager::initialize(const std::filesystem::path& storage, int inter
     storage_ = storage / L"wifi";
     profiles_dir_ = storage_ / L"profiles";
     pending_dir_ = storage_ / L"pending";
+    tombstones_dir_ = storage_ / L"tombstones";
     interval_seconds_ = std::max(1, interval_seconds);
     log_sensitive_names_ = log_sensitive_names;
     sync_on_enable_ = sync_on_enable;
@@ -95,11 +99,14 @@ bool WifiSyncManager::initialize(const std::filesystem::path& storage, int inter
     std::error_code error;
     std::filesystem::create_directories(profiles_dir_, error);
     std::filesystem::create_directories(pending_dir_, error);
+    std::filesystem::create_directories(tombstones_dir_, error);
+    load_tombstones();
     if (error || !load_global()) {
         WlanCloseHandle(wlan_handle_, nullptr);
         wlan_handle_ = nullptr;
         return false;
     }
+    prune_tombstoned_global();
     save_metadata();
     const DWORD notification_result = WlanRegisterNotification(
         wlan_handle_,
@@ -138,10 +145,22 @@ size_t WifiSyncManager::global_profile_count() const {
     return global_profiles_.size();
 }
 
+size_t WifiSyncManager::tombstone_count() const {
+    return tombstones_.size();
+}
+
 void WifiSyncManager::tick(bool force_scan) {
+    if (load_tombstones()) {
+        dirty_ = true;
+        propagate_pending_ = true;
+    }
     if (!available()) return;
     const uint64_t now = GetTickCount64();
     if (!force_scan && !dirty_.load() && now < next_scan_tick_) return;
+    prune_tombstoned_global();
+    if (!tombstones_.empty()) {
+        enforce_tombstones();
+    }
     std::vector<WifiProfileRecord> local;
     if (enumerate_local(local)) {
         discover_offline_profiles(local);
@@ -228,6 +247,10 @@ bool WifiSyncManager::read_profile_list(const GUID& interface_guid, WLAN_INTERFA
 bool WifiSyncManager::merge_global(const std::vector<WifiProfileRecord>& local_profiles) {
     bool changed = false;
     for (const auto& local : local_profiles) {
+        if (is_tombstoned(local.hash)) {
+            // An explicit forget wins over any stale copy still visible on an interface.
+            continue;
+        }
         auto it = global_profiles_.find(local.hash);
         bool local_changed = false;
         const auto old_hash = it == global_profiles_.end() ? std::wstring{} : it->second.hash;
@@ -313,7 +336,7 @@ bool WifiSyncManager::propagate() {
 
     std::map<std::wstring, const WifiGlobalProfile*> masters;
     for (const auto& [_, profile] : global_profiles_) {
-        if (!profile.propagatable) continue;
+        if (!profile.propagatable || is_tombstoned(profile.hash)) continue;
         auto it = masters.find(profile.name);
         if (it == masters.end()) {
             masters.emplace(profile.name, &profile);
@@ -360,6 +383,119 @@ bool WifiSyncManager::set_profile_on_interface(const GUID& interface_guid, const
     const auto pending = pending_dir_ / (profile_filename(profile.hash) + L"." + guid_text(interface_guid) + L".pending");
     write_atomic(pending, utf8(profile.hash));
     return false;
+}
+
+bool WifiSyncManager::load_tombstones() {
+    std::map<std::wstring, uint64_t> next;
+    std::error_code error;
+    if (std::filesystem::exists(tombstones_dir_, error)) {
+        const uint64_t now = static_cast<uint64_t>(std::time(nullptr));
+        for (const auto& entry : std::filesystem::directory_iterator(tombstones_dir_, error)) {
+            if (error || !entry.is_regular_file() || entry.path().extension() != L".tombstone") continue;
+            std::wstring hash = entry.path().stem().wstring();
+            std::transform(hash.begin(), hash.end(), hash.begin(),
+                [](wchar_t value) { return static_cast<wchar_t>(std::towlower(value)); });
+            if (hash.empty()) continue;
+
+            std::ifstream input(entry.path(), std::ios::binary);
+            std::string bytes((std::istreambuf_iterator<char>(input)), {});
+            uint64_t expires = 0;
+            const auto marker = bytes.find("expires=");
+            if (marker != std::string::npos) {
+                expires = std::strtoull(bytes.c_str() + marker + 8, nullptr, 10);
+            }
+            if (expires != 0 && now > expires) {
+                std::error_code remove_error;
+                std::filesystem::remove(entry.path(), remove_error);
+                continue;
+            }
+
+            next[hash] = expires;
+        }
+    }
+
+    const bool changed = next != tombstones_;
+    tombstones_ = std::move(next);
+    return changed;
+}
+
+bool WifiSyncManager::is_tombstoned(const std::wstring& hash) const {
+    std::wstring key = hash;
+    std::transform(key.begin(), key.end(), key.begin(),
+        [](wchar_t value) { return static_cast<wchar_t>(std::towlower(value)); });
+    return tombstones_.find(key) != tombstones_.end();
+}
+
+void WifiSyncManager::remove_pending_for(const std::wstring& hash) {
+    std::error_code error;
+    if (!std::filesystem::exists(pending_dir_, error)) return;
+    const std::wstring prefix = profile_filename(hash) + L".";
+    for (const auto& entry : std::filesystem::directory_iterator(pending_dir_, error)) {
+        if (error || !entry.is_regular_file()) continue;
+        if (entry.path().filename().wstring().rfind(prefix, 0) != 0) continue;
+        std::error_code remove_error;
+        std::filesystem::remove(entry.path(), remove_error);
+    }
+}
+
+bool WifiSyncManager::prune_tombstoned_global() {
+    bool changed = false;
+    for (auto it = global_profiles_.begin(); it != global_profiles_.end();) {
+        if (!is_tombstoned(it->first)) {
+            ++it;
+            continue;
+        }
+
+        std::error_code error;
+        std::filesystem::remove(profiles_dir_ / profile_filename(it->first), error);
+        remove_pending_for(it->first);
+        it = global_profiles_.erase(it);
+        changed = true;
+    }
+
+    if (changed) save_metadata();
+    return true;
+}
+
+bool WifiSyncManager::enforce_tombstones() {
+    if (tombstones_.empty()) return true;
+    PWLAN_INTERFACE_INFO_LIST interfaces = nullptr;
+    if (WlanEnumInterfaces(wlan_handle_, nullptr, &interfaces) != ERROR_SUCCESS || interfaces == nullptr) {
+        return false;
+    }
+
+    bool ok = true;
+    for (DWORD i = 0; i < interfaces->dwNumberOfItems; ++i) {
+        const GUID interface_guid = interfaces->InterfaceInfo[i].InterfaceGuid;
+        PWLAN_PROFILE_INFO_LIST list = nullptr;
+        if (WlanGetProfileList(wlan_handle_, &interface_guid, nullptr, &list) != ERROR_SUCCESS || list == nullptr) {
+            continue;
+        }
+
+        for (DWORD p = 0; p < list->dwNumberOfItems; ++p) {
+            const auto& info = list->ProfileInfo[p];
+            LPWSTR xml = nullptr;
+            DWORD flags = 0;
+            DWORD granted = 0;
+            if (WlanGetProfile(wlan_handle_, &interface_guid, info.strProfileName, nullptr, &xml, &flags, &granted) != ERROR_SUCCESS ||
+                xml == nullptr) {
+                continue;
+            }
+
+            const std::wstring hash = sha256_text(trim_xml(xml));
+            WlanFreeMemory(xml);
+            if (!is_tombstoned(hash)) continue;
+
+            const DWORD deleted = WlanDeleteProfile(wlan_handle_, &interface_guid, info.strProfileName, nullptr);
+            if (deleted != ERROR_SUCCESS && deleted != ERROR_FILE_NOT_FOUND && deleted != ERROR_NOT_FOUND) {
+                ok = false;
+            }
+        }
+        WlanFreeMemory(list);
+    }
+
+    WlanFreeMemory(interfaces);
+    return ok;
 }
 
 void WifiSyncManager::notification(const WLAN_NOTIFICATION_DATA* data) {

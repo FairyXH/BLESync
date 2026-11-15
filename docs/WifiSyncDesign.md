@@ -9,7 +9,7 @@ Bluetooth = Local <-> Persistent Mirror
              add / modify / delete
 
 Wi-Fi      = Local + Persistent -> Global Union -> Available Interfaces
-             add / modify / never delete from Global
+             add / modify; explicit tombstone -> delete
 ```
 
 ## 运行边界
@@ -32,7 +32,9 @@ StoragePath\wifi\
 ├─ profiles\
 │  └─ <sha256>.xml
 ├─ pending\
-│  └─ <sha256>.pending
+│  └─ <sha256>.xml.<guid>.pending
+├─ tombstones\
+│  └─ <sha256>.tombstone
 └─ metadata.ini
 ```
 
@@ -57,22 +59,25 @@ Wi-Fi XML 和 Bluetooth Keys 都受到 Storage 根目录递归 DACL 保护，仅
 Service Start
   -> WifiSyncManager 初始化 WlanOpenHandle
   -> 注册 WLAN ACM notification
-  -> 读取 Global XML
+  -> 读取 tombstones
+  -> 读取 Global XML，删除已墓碑化的 hash
   -> 读取当前可见接口 profile
   -> 只读发现 Wlansvc 历史 XML
-  -> Global = Global union Local
+  -> Global = Global union Local（跳过墓碑 hash）
   -> 原子写入新增/更新 Global XML
   -> 对每个当前接口调用 WlanSetProfile
   -> 离线接口保留 Pending
 
 每次 Wi-Fi due
-  -> 若 Wlan API 暂时不可用，记录 Pending，等待下次
+  -> 重新读取 tombstones；有变化就置 dirty
+  -> 删除墓碑 hash 对应的 Global XML、pending 文件
+  -> 对所有接口调用 WlanDeleteProfile 清除同 hash 的残留
   -> notification dirty 或 fallback interval 到期时枚举
   -> 只在 hash 不同或 profile 缺失时 WlanSetProfile
   -> 失败不删除 Global，保留 pending
 ```
 
-删除本地 profile 不会触发 Global 删除，也不会删除 `WlanDeleteProfile`。这是明确的 Wi-Fi 只增不删语义；用户需要接受后续同步可能重新传播该 profile。
+**删除墓碑是唯一的删除入口。** `<hash>.tombstone` 文件名就是规范化 XML 的 SHA-256，内容可带 `expires=<unix 秒>` 和 `ssid_hex=<UTF-8 hex>`。BLESync 每轮加载墓碑，删除对应 Global XML 与 pending 文件，并从所有当前接口调用 `WlanDeleteProfile`；`merge_global` 和 `propagate` 都跳过墓碑 hash。这样用户从 NetworkGuardian“忘记网络”后，不会被 Global Union 再次传播回来。NetworkGuardian 写入 1 小时收敛窗口；窗口结束后墓碑自动失效，不会永久阻止用户重新添加同一网络。
 
 ## 通知
 

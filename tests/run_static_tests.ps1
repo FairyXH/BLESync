@@ -40,4 +40,62 @@ if (Test-Path $logPath) {
   if ([regex]::IsMatch($log, '(?i)link.?key')) { throw 'Log contains Link Key text.' }
   if ([regex]::IsMatch($log, '(?i)[0-9a-f]{32,}')) { throw 'Log contains long hexadecimal text.' }
 }
+
+# Tombstone contract: --wifi-prune must delete the Global XML and clear metadata without scanning
+# or propagating. This uses a throwaway storage directory.
+$temp = Join-Path ([System.IO.Path]::GetTempPath()) ('blesync-tombstone-' + [Guid]::NewGuid().ToString('N'))
+try {
+  $storage = Join-Path $temp 'storage'
+  $wifi = Join-Path $storage 'wifi'
+  $profiles = Join-Path $wifi 'profiles'
+  $tombstones = Join-Path $wifi 'tombstones'
+  New-Item -ItemType Directory -Force -Path $profiles, $tombstones | Out-Null
+  $testExe = Join-Path $temp 'BLESync.exe'
+  Copy-Item $exe $testExe
+  @"
+[BLESync]
+StoragePath=$storage
+ScanInterval=5
+LogLevel=INFO
+LogSensitiveNames=false
+
+[WiFi]
+Enabled=true
+ScanInterval=5
+SyncOnServiceStart=false
+SyncOnWiFiEnable=false
+"@ | Set-Content -Path (Join-Path $temp 'BLESync.ini') -Encoding UTF8
+
+  $xml = @'
+<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
+  <name>TombstoneTest</name>
+  <SSIDConfig><SSID><name>TombstoneTest</name></SSID></SSIDConfig>
+  <connectionType>ESS</connectionType><connectionMode>manual</connectionMode>
+  <MSM><security><authEncryption><authentication>open</authentication><encryption>none</encryption><useOneX>false</useOneX></authEncryption></security></MSM>
+</WLANProfile>
+'@
+  $normalized = ($xml -replace "`r`n", "`n" -replace "`r", "`n").Trim()
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($normalized))).Replace('-', '').ToLowerInvariant()
+  }
+  finally {
+    $sha.Dispose()
+  }
+  $profilePath = Join-Path $profiles ($hash + '.xml')
+  Set-Content -LiteralPath $profilePath -Value $xml -Encoding UTF8
+  Set-Content -LiteralPath (Join-Path $tombstones ($hash + '.tombstone')) -Value "expires=2000000000`n" -Encoding UTF8
+  Set-Content -LiteralPath (Join-Path $wifi 'metadata.ini') -Value "[WiFi]`r`nProfileCount=1`r`nProfileHash=$hash`r`n" -Encoding UTF8
+
+  $prune = Start-Process -FilePath $testExe -ArgumentList '--wifi-prune' -Wait -PassThru -WindowStyle Hidden
+  if ($prune.ExitCode -ne 0) { throw ('--wifi-prune returned ' + $prune.ExitCode) }
+  if (Test-Path -LiteralPath $profilePath) { throw 'Tombstoned Global profile was not deleted.' }
+  $metadata = Get-Content -Raw -LiteralPath (Join-Path $wifi 'metadata.ini')
+  if ($metadata -notmatch 'ProfileCount=0') { throw 'Tombstone prune did not update ProfileCount.' }
+  Write-Output 'PASS: tombstone prune deleted the Global profile.'
+}
+finally {
+  if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 Write-Output ('PASS: CLI and capture checks completed; capture_exit=' + $captureExit)
