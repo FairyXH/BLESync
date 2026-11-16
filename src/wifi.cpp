@@ -50,8 +50,33 @@ std::wstring trim_xml(std::wstring value) {
     return result;
 }
 
-bool is_enterprise_profile(const std::wstring& xml) {
-    return xml.find(L"<useOneX>true</useOneX>") != std::wstring::npos
+int hex_value(char value) {
+    if (value >= '0' && value <= '9') return value - '0';
+    if (value >= 'a' && value <= 'f') return value - 'a' + 10;
+    if (value >= 'A' && value <= 'F') return value - 'A' + 10;
+    return -1;
+}
+
+std::wstring hex_to_text(const std::string& hex_value_text) {
+    if (hex_value_text.empty() || hex_value_text.size() % 2 != 0) return {};
+    std::string bytes;
+    bytes.reserve(hex_value_text.size() / 2);
+    for (size_t i = 0; i < hex_value_text.size(); i += 2) {
+        const int high = hex_value(hex_value_text[i]);
+        const int low = hex_value(hex_value_text[i + 1]);
+        if (high < 0 || low < 0) return {};
+        bytes.push_back(static_cast<char>((high << 4) | low));
+    }
+    const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(),
+        static_cast<int>(bytes.size()), nullptr, 0);
+    if (size <= 0) return {};
+    std::wstring result(size, L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(),
+        static_cast<int>(bytes.size()), result.data(), size);
+    return result;
+}
+
+bool is_enterprise_profile(const std::wstring& xml) {    return xml.find(L"<useOneX>true</useOneX>") != std::wstring::npos
         || xml.find(L"<authentication>WPA2</authentication>") != std::wstring::npos
         || xml.find(L"<authentication>WPA3ENT</authentication>") != std::wstring::npos
         || xml.find(L"<authentication>WPA</authentication>") != std::wstring::npos;
@@ -247,7 +272,7 @@ bool WifiSyncManager::read_profile_list(const GUID& interface_guid, WLAN_INTERFA
 bool WifiSyncManager::merge_global(const std::vector<WifiProfileRecord>& local_profiles) {
     bool changed = false;
     for (const auto& local : local_profiles) {
-        if (is_tombstoned(local.hash)) {
+        if (is_tombstoned(local.hash) || is_ssid_tombstoned(profile_ssid(local.xml))) {
             // An explicit forget wins over any stale copy still visible on an interface.
             continue;
         }
@@ -336,7 +361,8 @@ bool WifiSyncManager::propagate() {
 
     std::map<std::wstring, const WifiGlobalProfile*> masters;
     for (const auto& [_, profile] : global_profiles_) {
-        if (!profile.propagatable || is_tombstoned(profile.hash)) continue;
+        if (!profile.propagatable || is_tombstoned(profile.hash) ||
+            is_ssid_tombstoned(profile_ssid(profile.xml))) continue;
         auto it = masters.find(profile.name);
         if (it == masters.end()) {
             masters.emplace(profile.name, &profile);
@@ -387,6 +413,7 @@ bool WifiSyncManager::set_profile_on_interface(const GUID& interface_guid, const
 
 bool WifiSyncManager::load_tombstones() {
     std::map<std::wstring, uint64_t> next;
+    std::set<std::wstring> next_ssids;
     std::error_code error;
     if (std::filesystem::exists(tombstones_dir_, error)) {
         const uint64_t now = static_cast<uint64_t>(std::time(nullptr));
@@ -410,12 +437,22 @@ bool WifiSyncManager::load_tombstones() {
                 continue;
             }
 
+            const auto ssid_marker = bytes.find("ssid_hex=");
+            if (ssid_marker != std::string::npos) {
+                const auto start = ssid_marker + 9;
+                const auto end = bytes.find_first_of("\r\n", start);
+                const auto ssid = hex_to_text(bytes.substr(start,
+                    end == std::string::npos ? std::string::npos : end - start));
+                if (!ssid.empty()) next_ssids.insert(ssid);
+            }
+
             next[hash] = expires;
         }
     }
 
-    const bool changed = next != tombstones_;
+    const bool changed = next != tombstones_ || next_ssids != tombstoned_ssids_;
     tombstones_ = std::move(next);
+    tombstoned_ssids_ = std::move(next_ssids);
     return changed;
 }
 
@@ -424,6 +461,22 @@ bool WifiSyncManager::is_tombstoned(const std::wstring& hash) const {
     std::transform(key.begin(), key.end(), key.begin(),
         [](wchar_t value) { return static_cast<wchar_t>(std::towlower(value)); });
     return tombstones_.find(key) != tombstones_.end();
+}
+
+bool WifiSyncManager::is_ssid_tombstoned(const std::wstring& ssid) const {
+    return !ssid.empty() && tombstoned_ssids_.find(ssid) != tombstoned_ssids_.end();
+}
+
+std::wstring WifiSyncManager::profile_ssid(const std::wstring& xml) {
+    const auto config = xml.find(L"<SSIDConfig");
+    if (config == std::wstring::npos) return {};
+    const auto ssid = xml.find(L"<SSID", config);
+    if (ssid == std::wstring::npos) return {};
+    const auto name = xml.find(L"<name>", ssid);
+    if (name == std::wstring::npos) return {};
+    const auto end = xml.find(L"</name>", name);
+    if (end == std::wstring::npos) return {};
+    return xml.substr(name + 6, end - name - 6);
 }
 
 void WifiSyncManager::remove_pending_for(const std::wstring& hash) {
@@ -441,7 +494,7 @@ void WifiSyncManager::remove_pending_for(const std::wstring& hash) {
 bool WifiSyncManager::prune_tombstoned_global() {
     bool changed = false;
     for (auto it = global_profiles_.begin(); it != global_profiles_.end();) {
-        if (!is_tombstoned(it->first)) {
+        if (!is_tombstoned(it->first) && !is_ssid_tombstoned(profile_ssid(it->second.xml))) {
             ++it;
             continue;
         }
@@ -458,7 +511,7 @@ bool WifiSyncManager::prune_tombstoned_global() {
 }
 
 bool WifiSyncManager::enforce_tombstones() {
-    if (tombstones_.empty()) return true;
+    if (tombstones_.empty() && tombstoned_ssids_.empty()) return true;
     PWLAN_INTERFACE_INFO_LIST interfaces = nullptr;
     if (WlanEnumInterfaces(wlan_handle_, nullptr, &interfaces) != ERROR_SUCCESS || interfaces == nullptr) {
         return false;
@@ -483,9 +536,15 @@ bool WifiSyncManager::enforce_tombstones() {
             }
 
             const std::wstring hash = sha256_text(trim_xml(xml));
+            const std::wstring ssid = profile_ssid(xml);
+            const std::wstring xml_copy = xml;
             WlanFreeMemory(xml);
-            if (!is_tombstoned(hash)) continue;
+            if (!is_tombstoned(hash) && !is_ssid_tombstoned(ssid)) continue;
 
+            // A profile whose XML file disappeared can survive as a registry-only ghost. Re-writing
+            // the same document materializes the registration, then WlanDeleteProfile removes it.
+            DWORD reason = 0;
+            WlanSetProfile(wlan_handle_, &interface_guid, 0, xml_copy.c_str(), nullptr, TRUE, nullptr, &reason);
             const DWORD deleted = WlanDeleteProfile(wlan_handle_, &interface_guid, info.strProfileName, nullptr);
             if (deleted != ERROR_SUCCESS && deleted != ERROR_FILE_NOT_FOUND && deleted != ERROR_NOT_FOUND) {
                 ok = false;

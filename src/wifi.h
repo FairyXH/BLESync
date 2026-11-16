@@ -60,11 +60,13 @@ private:
     bool prune_tombstoned_global();
     bool enforce_tombstones();
     bool is_tombstoned(const std::wstring& hash) const;
+    bool is_ssid_tombstoned(const std::wstring& ssid) const;
     void remove_pending_for(const std::wstring& hash);
     void notification(const WLAN_NOTIFICATION_DATA* data);
     static void WINAPI notification_callback(PWLAN_NOTIFICATION_DATA data, PVOID context);
     static std::wstring stable_identity(const std::wstring& name, const std::wstring& xml);
     static std::wstring extract_tag(const std::wstring& xml, const std::wstring& tag);
+    static std::wstring profile_ssid(const std::wstring& xml);
     static std::wstring sha256_text(const std::wstring& text);
     static std::wstring guid_text(const GUID& guid);
     static std::wstring profile_filename(const std::wstring& hash);
@@ -78,6 +80,7 @@ private:
     std::filesystem::path tombstones_dir_;
     std::map<std::wstring, WifiGlobalProfile> global_profiles_;
     std::map<std::wstring, uint64_t> tombstones_;
+    std::set<std::wstring> tombstoned_ssids_;
     std::set<std::wstring> known_interface_guids_;
     std::atomic<bool> dirty_{true};
     std::atomic<bool> propagate_pending_{true};

@@ -60,24 +60,24 @@ Service Start
   -> WifiSyncManager 初始化 WlanOpenHandle
   -> 注册 WLAN ACM notification
   -> 读取 tombstones
-  -> 读取 Global XML，删除已墓碑化的 hash
+  -> 读取 Global XML，删除已墓碑化的 hash/SSID
   -> 读取当前可见接口 profile
   -> 只读发现 Wlansvc 历史 XML
-  -> Global = Global union Local（跳过墓碑 hash）
+  -> Global = Global union Local（跳过墓碑 hash/SSID）
   -> 原子写入新增/更新 Global XML
   -> 对每个当前接口调用 WlanSetProfile
   -> 离线接口保留 Pending
 
 每次 Wi-Fi due
   -> 重新读取 tombstones；有变化就置 dirty
-  -> 删除墓碑 hash 对应的 Global XML、pending 文件
-  -> 对所有接口调用 WlanDeleteProfile 清除同 hash 的残留
+  -> 删除墓碑 hash/SSID 对应的 Global XML、pending 文件
+  -> 对所有接口先 WlanSetProfile 重写同 XML，再 WlanDeleteProfile 清除同 hash/SSID 的残留
   -> notification dirty 或 fallback interval 到期时枚举
   -> 只在 hash 不同或 profile 缺失时 WlanSetProfile
   -> 失败不删除 Global，保留 pending
 ```
 
-**删除墓碑是唯一的删除入口。** `<hash>.tombstone` 文件名就是规范化 XML 的 SHA-256，内容可带 `expires=<unix 秒>` 和 `ssid_hex=<UTF-8 hex>`。BLESync 每轮加载墓碑，删除对应 Global XML 与 pending 文件，并从所有当前接口调用 `WlanDeleteProfile`；`merge_global` 和 `propagate` 都跳过墓碑 hash。这样用户从 NetworkGuardian“忘记网络”后，不会被 Global Union 再次传播回来。NetworkGuardian 写入 1 小时收敛窗口；窗口结束后墓碑自动失效，不会永久阻止用户重新添加同一网络。
+**删除墓碑是唯一的删除入口。** `<hash>.tombstone` 文件名就是规范化 XML 的 SHA-256，内容可带 `expires=<unix 秒>` 和 `ssid_hex=<UTF-8 hex>`。BLESync 每轮加载墓碑，删除对应 Global XML 与 pending 文件，并从所有当前接口清除同 hash 或同 SSID 的 profile；`merge_global` 和 `propagate` 都跳过墓碑 hash/SSID。这样用户从 NetworkGuardian“忘记网络”后，不会被 Global Union 再次传播回来，也能覆盖网卡重新插入后从 WlanSvc 注册表恢复的变体。清除前先重写同一 XML 再删除，避免“XML 已删、注册表还在”的幽灵项导致删除无效。NetworkGuardian 写入 1 小时收敛窗口；窗口结束后墓碑自动失效，不会永久阻止用户重新添加同一网络。
 
 ## 通知
 

@@ -87,7 +87,9 @@ Wi-Fi 使用 `WlanOpenHandle`、`WlanEnumInterfaces`、`WlanGetProfileList`、`W
 **删除协调：** 其他程序（当前为 NetworkGuardian 的“管理已知网络”页）在用户确认忘记网络时写入
 `wifi\tombstones\<sha256>.tombstone`。文件名是规范化 XML 的 SHA-256，内容可带
 `ssid_hex=<UTF-8 hex>` 与 `expires=<unix 秒>`。BLESync 每轮读取墓碑，删除对应 Global XML、
-pending 文件，并从所有当前接口清除同 hash 的 profile；合并和传播都会跳过墓碑 hash。墓碑是跨同步器
+pending 文件，并从所有当前接口清除同 hash **或同 SSID** 的 profile；合并和传播都会跳过墓碑 hash/SSID。
+删除前先 `WlanSetProfile(overwrite)` 重写同一 XML，再 `WlanDeleteProfile`，以清理“XML 已删、注册表还在”
+的幽灵项。墓碑是跨同步器
 的删除合同，避免“删掉又被 Global Union 传播回来”。NetworkGuardian 使用 1 小时收敛窗口。
 `BLESync.exe --wifi-prune` 只执行墓碑清理后退出，不扫描、不传播，可用于测试或服务停止后的手工收敛。
 

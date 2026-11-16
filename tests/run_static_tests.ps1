@@ -84,7 +84,7 @@ SyncOnWiFiEnable=false
   }
   $profilePath = Join-Path $profiles ($hash + '.xml')
   Set-Content -LiteralPath $profilePath -Value $xml -Encoding UTF8
-  Set-Content -LiteralPath (Join-Path $tombstones ($hash + '.tombstone')) -Value "expires=2000000000`n" -Encoding UTF8
+  Set-Content -LiteralPath (Join-Path $tombstones 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.tombstone') -Value "ssid_hex=546f6d6273746f6e6554657374`nexpires=2000000000`n" -Encoding UTF8
   Set-Content -LiteralPath (Join-Path $wifi 'metadata.ini') -Value "[WiFi]`r`nProfileCount=1`r`nProfileHash=$hash`r`n" -Encoding UTF8
 
   $prune = Start-Process -FilePath $testExe -ArgumentList '--wifi-prune' -Wait -PassThru -WindowStyle Hidden
