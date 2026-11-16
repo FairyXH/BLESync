@@ -77,7 +77,15 @@ Service Start
   -> 失败不删除 Global，保留 pending
 ```
 
-**删除墓碑是唯一的删除入口。** `<hash>.tombstone` 文件名就是规范化 XML 的 SHA-256，内容可带 `expires=<unix 秒>` 和 `ssid_hex=<UTF-8 hex>`。BLESync 每轮加载墓碑，删除对应 Global XML 与 pending 文件，并从所有当前接口清除同 hash 或同 SSID 的 profile；`merge_global` 和 `propagate` 都跳过墓碑 hash/SSID。这样用户从 NetworkGuardian“忘记网络”后，不会被 Global Union 再次传播回来，也能覆盖网卡重新插入后从 WlanSvc 注册表恢复的变体。清除前先重写同一 XML 再删除，避免“XML 已删、注册表还在”的幽灵项导致删除无效。NetworkGuardian 写入 1 小时收敛窗口；窗口结束后墓碑自动失效，不会永久阻止用户重新添加同一网络。
+**删除有两个入口。** 常规路径是 IPC：`\\.\pipe\BLESync-WifiForget`（仅 SYSTEM/Administrators 可连接），
+消息为 `forget\t<SSID UTF-8>`，回执 `OK global=<n>` 或 `ERR`。收到后 `forget_ssid(ssid, global_only=true)`
+立即从内存与磁盘删除 Global 副本和 pending，不需要等扫描周期。第二个入口是删除墓碑
+`<hash>.tombstone`（文件名 = 规范化 XML 的 SHA-256，内容可带 `expires=<unix 秒>` 与
+`ssid_hex=<UTF-8 hex>`）：每轮加载，删除对应 Global XML/pending，并从所有当前接口先
+`WlanSetProfile(overwrite)` 重写同 XML 再 `WlanDeleteProfile` 清除同 hash 或同 SSID 的 profile；
+`merge_global` 与 `propagate` 都跳过墓碑 hash/SSID。重写是为了清理“XML 已删、注册表还在”的幽灵项。
+NetworkGuardian 常规忘记走 IPC、删除前后各清一次；只有 IPC 不可用时才写 10 分钟兜底墓碑。
+`BLESync.exe --wifi-prune` 只执行墓碑清理后退出。
 
 ## 通知
 

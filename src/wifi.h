@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -36,12 +37,19 @@ struct WifiGlobalProfile {
     std::set<std::wstring> source_interfaces;
 };
 
+struct WifiForgetResult {
+    size_t global_removed = 0;
+    size_t profiles_removed = 0;
+    bool ok = true;
+};
+
 class WifiSyncManager {
 public:
     bool initialize(const std::filesystem::path& storage, int interval_seconds, bool log_sensitive_names, bool sync_on_enable, bool sync_on_service_start);
     void shutdown();
     void mark_dirty();
     void tick(bool force_scan = false);
+    WifiForgetResult forget_ssid(const std::wstring& ssid, bool global_only);
     bool available() const;
     size_t global_profile_count() const;
     size_t tombstone_count() const;
@@ -81,6 +89,7 @@ private:
     std::map<std::wstring, WifiGlobalProfile> global_profiles_;
     std::map<std::wstring, uint64_t> tombstones_;
     std::set<std::wstring> tombstoned_ssids_;
+    std::mutex operation_mutex_;
     std::set<std::wstring> known_interface_guids_;
     std::atomic<bool> dirty_{true};
     std::atomic<bool> propagate_pending_{true};

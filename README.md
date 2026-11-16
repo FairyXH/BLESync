@@ -84,13 +84,13 @@ Wi-Fi 使用 `WlanOpenHandle`、`WlanEnumInterfaces`、`WlanGetProfileList`、`W
 
 当前可见 WLAN Interface 的 Profile 会合并到 Global Union，并传播到所有当前可见 WLAN Interface。适配器拔出后，Windows WLAN API 不允许继续对已移除 Interface GUID 操作；BLESync 保留 Global XML，待接口未来重新出现后再次传播。
 
-**删除协调：** 其他程序（当前为 NetworkGuardian 的“管理已知网络”页）在用户确认忘记网络时写入
-`wifi\tombstones\<sha256>.tombstone`。文件名是规范化 XML 的 SHA-256，内容可带
-`ssid_hex=<UTF-8 hex>` 与 `expires=<unix 秒>`。BLESync 每轮读取墓碑，删除对应 Global XML、
-pending 文件，并从所有当前接口清除同 hash **或同 SSID** 的 profile；合并和传播都会跳过墓碑 hash/SSID。
-删除前先 `WlanSetProfile(overwrite)` 重写同一 XML，再 `WlanDeleteProfile`，以清理“XML 已删、注册表还在”
-的幽灵项。墓碑是跨同步器
-的删除合同，避免“删掉又被 Global Union 传播回来”。NetworkGuardian 使用 1 小时收敛窗口。
+**删除协调：** 常规路径是 IPC——`\\.\pipe\BLESync-WifiForget`（仅 SYSTEM/Administrators 可连接），
+消息 `forget\t<SSID UTF-8>`，回执 `OK global=<n>` 或 `ERR`；收到后立即删除 Global 副本与 pending，
+不等扫描周期。备选路径是墓碑 `wifi\tombstones\<sha256>.tombstone`（内容可带 `ssid_hex=<UTF-8 hex>`
+与 `expires=<unix 秒>`）：每轮读取，删除对应 Global XML/pending，并从所有当前接口先重写同 XML 再
+`WlanDeleteProfile` 清除同 hash 或同 SSID 的 profile；合并和传播都会跳过墓碑 hash/SSID。墓碑同时
+清理“XML 已删、注册表还在”的幽灵项。NetworkGuardian 常规忘记走 IPC、删除前后各清一次；
+只有 IPC 不可用时才写 10 分钟兜底墓碑。
 `BLESync.exe --wifi-prune` 只执行墓碑清理后退出，不扫描、不传播，可用于测试或服务停止后的手工收敛。
 
 详细边界见：

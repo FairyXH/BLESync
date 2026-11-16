@@ -175,6 +175,7 @@ size_t WifiSyncManager::tombstone_count() const {
 }
 
 void WifiSyncManager::tick(bool force_scan) {
+    std::lock_guard<std::mutex> operation_lock(operation_mutex_);
     if (load_tombstones()) {
         dirty_ = true;
         propagate_pending_ = true;
@@ -196,6 +197,83 @@ void WifiSyncManager::tick(bool force_scan) {
     }
     dirty_ = false;
     next_scan_tick_ = now + static_cast<uint64_t>(interval_seconds_) * 1000;
+}
+
+WifiForgetResult WifiSyncManager::forget_ssid(const std::wstring& ssid, bool global_only) {
+    std::lock_guard<std::mutex> operation_lock(operation_mutex_);
+    WifiForgetResult result;
+    if (ssid.empty()) {
+        result.ok = false;
+        return result;
+    }
+
+    bool changed = false;
+    for (auto it = global_profiles_.begin(); it != global_profiles_.end();) {
+        if (profile_ssid(it->second.xml) != ssid) {
+            ++it;
+            continue;
+        }
+
+        std::error_code error;
+        std::filesystem::remove(profiles_dir_ / profile_filename(it->first), error);
+        remove_pending_for(it->first);
+        it = global_profiles_.erase(it);
+        result.global_removed++;
+        changed = true;
+    }
+    if (changed) save_metadata();
+    if (global_only) return result;
+
+    if (!available()) {
+        result.ok = false;
+        return result;
+    }
+
+    PWLAN_INTERFACE_INFO_LIST interfaces = nullptr;
+    if (WlanEnumInterfaces(wlan_handle_, nullptr, &interfaces) != ERROR_SUCCESS || interfaces == nullptr) {
+        result.ok = false;
+        return result;
+    }
+
+    for (DWORD i = 0; i < interfaces->dwNumberOfItems; ++i) {
+        const GUID interface_guid = interfaces->InterfaceInfo[i].InterfaceGuid;
+        PWLAN_PROFILE_INFO_LIST list = nullptr;
+        if (WlanGetProfileList(wlan_handle_, &interface_guid, nullptr, &list) != ERROR_SUCCESS || list == nullptr) {
+            continue;
+        }
+
+        for (DWORD p = 0; p < list->dwNumberOfItems; ++p) {
+            const auto& info = list->ProfileInfo[p];
+            LPWSTR xml = nullptr;
+            DWORD flags = 0;
+            DWORD granted = 0;
+            if (WlanGetProfile(wlan_handle_, &interface_guid, info.strProfileName, nullptr, &xml, &flags, &granted) != ERROR_SUCCESS ||
+                xml == nullptr) {
+                continue;
+            }
+
+            const std::wstring profile_ssid_value = profile_ssid(xml);
+            const std::wstring xml_copy = xml;
+            WlanFreeMemory(xml);
+            if (profile_ssid_value != ssid) continue;
+
+            // The forget is explicit and immediate: end a matching association first, then repair
+            // the registration and delete it. A registry-only ghost needs the rewrite.
+            WlanDisconnect(wlan_handle_, &interface_guid, nullptr);
+            DWORD reason = 0;
+            WlanSetProfile(wlan_handle_, &interface_guid, 0, xml_copy.c_str(), nullptr, TRUE, nullptr, &reason);
+            const DWORD deleted = WlanDeleteProfile(wlan_handle_, &interface_guid, info.strProfileName, nullptr);
+            if (deleted == ERROR_SUCCESS || deleted == ERROR_FILE_NOT_FOUND || deleted == ERROR_NOT_FOUND) {
+                result.profiles_removed++;
+            } else {
+                result.ok = false;
+            }
+        }
+        WlanFreeMemory(list);
+    }
+
+    WlanFreeMemory(interfaces);
+    return result;
 }
 
 bool WifiSyncManager::discover_offline_profiles(std::vector<WifiProfileRecord>& profiles) {

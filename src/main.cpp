@@ -43,6 +43,26 @@ static std::atomic<bool> g_stop{false};
 static SERVICE_STATUS_HANDLE g_status_handle = nullptr;
 static SERVICE_STATUS g_status{};
 static WifiSyncManager g_wifi;
+static std::atomic<bool> g_pipe_stop{false};
+static HANDLE g_pipe_thread = nullptr;
+static HANDLE g_pipe_security_descriptor = nullptr;
+static SECURITY_ATTRIBUTES g_pipe_security{};
+
+static SECURITY_ATTRIBUTES* admin_pipe_security() {
+    if (g_pipe_security_descriptor == nullptr) {
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                L"D:P(A;;GA;;;SY)(A;;GA;;;BA)",
+                SDDL_REVISION_1,
+                &g_pipe_security_descriptor,
+                nullptr)) {
+            return nullptr;
+        }
+        g_pipe_security.nLength = sizeof(g_pipe_security);
+        g_pipe_security.lpSecurityDescriptor = g_pipe_security_descriptor;
+        g_pipe_security.bInheritHandle = FALSE;
+    }
+    return &g_pipe_security;
+}
 
 struct Config {
     fs::path exe_dir, storage;
@@ -106,6 +126,7 @@ static Config load_config() {
 }
 
 static std::string wide_to_utf8(const std::wstring& value) { if (value.empty()) return {}; int n = WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr); std::string result(n, '\0'); WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), result.data(), n, nullptr, nullptr); return result; }
+static std::wstring utf8_to_wide(const std::string& value) { if (value.empty()) return {}; int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0); if (n <= 0) return {}; std::wstring result(n, L'\0'); MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), result.data(), n); return result; }
 
 static std::wstring format_message(const wchar_t* level, const std::wstring& message) { SYSTEMTIME t{}; GetLocalTime(&t); std::wstringstream out; out << L"[" << std::setfill(L'0') << std::setw(2) << t.wHour << L":" << std::setw(2) << t.wMinute << L":" << std::setw(2) << t.wSecond << L"] [" << level << L"] " << message; return out.str(); }
 
@@ -727,6 +748,78 @@ static bool install_service() {
 }
 static bool uninstall_service() { if (!is_admin()) return false; SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS); if (!manager) return false; SC_HANDLE service = OpenServiceW(manager, SERVICE_NAME, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE); if (!service) { CloseServiceHandle(manager); return GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST; } SERVICE_STATUS status{}; ControlService(service, SERVICE_CONTROL_STOP, &status); const bool ok = DeleteService(service) != FALSE; CloseServiceHandle(service); CloseServiceHandle(manager); return ok; }
 
+// Instant forget channel for NetworkGuardian: one message per connection, "forget\t<ssid>" in UTF-8.
+// The reply is "OK global=<n>" or "ERR". Only SYSTEM and Administrators may connect.
+static DWORD WINAPI wifi_forget_pipe_thread(LPVOID) {
+    for (;;) {
+        if (g_stop || g_pipe_stop) break;
+        HANDLE pipe = CreateNamedPipeW(
+            L"\\\\.\\pipe\\BLESync-WifiForget",
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+            1,
+            4096,
+            4096,
+            0,
+            admin_pipe_security());
+        if (pipe == INVALID_HANDLE_VALUE) {
+            Sleep(1000);
+            continue;
+        }
+
+        OVERLAPPED overlapped{};
+        overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (overlapped.hEvent == nullptr) {
+            CloseHandle(pipe);
+            Sleep(500);
+            continue;
+        }
+
+        const BOOL connected = ConnectNamedPipe(pipe, &overlapped);
+        if (!connected && GetLastError() == ERROR_IO_PENDING) {
+            while (!g_stop && !g_pipe_stop && WaitForSingleObject(overlapped.hEvent, 500) == WAIT_TIMEOUT) {
+            }
+            if (g_stop || g_pipe_stop) {
+                CancelIo(pipe);
+                CloseHandle(overlapped.hEvent);
+                CloseHandle(pipe);
+                break;
+            }
+        } else if (!connected && GetLastError() != ERROR_PIPE_CONNECTED) {
+            CloseHandle(overlapped.hEvent);
+            CloseHandle(pipe);
+            Sleep(200);
+            continue;
+        }
+        CloseHandle(overlapped.hEvent);
+
+        char request[4096]{};
+        DWORD read = 0;
+        if (ReadFile(pipe, request, sizeof(request) - 1, &read, nullptr) && read > 0) {
+            request[read] = '\0';
+            const std::string text(request, read);
+            const auto separator = text.find('\t');
+            if (text.rfind("forget", 0) == 0 && separator != std::string::npos) {
+                const std::wstring ssid = utf8_to_wide(text.substr(separator + 1));
+                const auto result = g_wifi.forget_ssid(ssid, true);
+                const std::string reply = result.ok
+                    ? "OK global=" + std::to_string(result.global_removed)
+                    : std::string("ERR");
+                DWORD written = 0;
+                WriteFile(pipe, reply.data(), static_cast<DWORD>(reply.size()), &written, nullptr);
+                g_log.write(L"信息",
+                    L"收到 Wi-Fi 忘记请求，Global 删除 " + std::to_wstring(result.global_removed) + L" 项");
+            }
+        }
+
+        FlushFileBuffers(pipe);
+        DisconnectNamedPipe(pipe);
+        CloseHandle(pipe);
+    }
+    return 0;
+}
+
+
 static void worker() {
     const Config config = load_config();
     g_log.init(config);
@@ -756,6 +849,13 @@ static void worker() {
             g_log.write(L"信息", L"Wi-Fi 同步模块已初始化，Global Profiles=" + std::to_wstring(g_wifi.global_profile_count()));
             if (config.wifi_sync_on_start) g_wifi.tick(true);
             protect_storage(config.storage);
+            g_pipe_stop = false;
+            g_pipe_thread = CreateThread(nullptr, 0, wifi_forget_pipe_thread, nullptr, 0, nullptr);
+            if (g_pipe_thread != nullptr) {
+                g_log.write(L"信息", L"Wi-Fi 忘记 IPC 通道已就绪");
+            } else {
+                g_log.write(L"警告", L"Wi-Fi 忘记 IPC 通道启动失败，删除将退化为文件墓碑");
+            }
         } else {
             g_log.write(L"警告", L"Wi-Fi WLAN API 初始化失败，Bluetooth 继续独立运行");
         }
@@ -964,6 +1064,14 @@ static void worker() {
         if (wake_for_bluetooth_change) {
             continue;
         }
+    }
+
+    g_pipe_stop = true;
+    if (g_pipe_thread != nullptr) {
+        CancelSynchronousIo(g_pipe_thread);
+        WaitForSingleObject(g_pipe_thread, 3000);
+        CloseHandle(g_pipe_thread);
+        g_pipe_thread = nullptr;
     }
 
     g_wifi.shutdown();
