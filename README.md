@@ -92,6 +92,8 @@ Wi-Fi 使用 `WlanOpenHandle`、`WlanEnumInterfaces`、`WlanGetProfileList`、`W
 清理“XML 已删、注册表还在”的幽灵项。NetworkGuardian 常规忘记走 IPC、删除前后各清一次；
 只有 IPC 不可用时才写 10 分钟兜底墓碑。
 `BLESync.exe --wifi-prune` 只执行墓碑清理后退出，不扫描、不传播，可用于测试或服务停止后的手工收敛。
+`BLESync.exe --wifi-compact` 按 SSID 身份收敛 Global：同一网络只保留传播母版（manual 优先），
+删除历史变体并更新 metadata；运行中的服务在每次合并时也会自动做同样的收敛。
 
 详细边界见：
 

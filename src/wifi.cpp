@@ -354,45 +354,116 @@ bool WifiSyncManager::merge_global(const std::vector<WifiProfileRecord>& local_p
             // An explicit forget wins over any stale copy still visible on an interface.
             continue;
         }
-        auto it = global_profiles_.find(local.hash);
-        bool local_changed = false;
-        const auto old_hash = it == global_profiles_.end() ? std::wstring{} : it->second.hash;
-        if (it == global_profiles_.end()) {
-            WifiGlobalProfile global;
-            global.identity = stable_identity(local.name, local.xml);
-            global.name = local.name;
-            global.xml = local.xml;
-            global.hash = local.hash;
-            global.last_observed_tick = local.observed_tick;
-            global.connected_observed = local.connected;
-            global.user_profile = local.user_profile;
-            global.group_policy = local.group_policy;
-            // An 802.1X profile XML does not contain the current user's EAP credential blob.
-            // Replaying it from LocalSystem can therefore erase a working per-user setup and make
-            // Windows prompt for credentials. Archive enterprise XML, but leave its ownership to
-            // NetworkGuardian (or Windows) and never propagate it across interfaces.
-            global.propagatable = !local.group_policy && !is_enterprise_profile(local.xml);
-            global.source_interfaces.insert(guid_text(local.interface_guid));
-            global_profiles_.emplace(global.hash, std::move(global));
-            changed = true;
-        } else {
-            local_changed = it->second.hash != local.hash;
-            it->second.xml = local.xml;
-            it->second.hash = local.hash;
-            it->second.connected_observed = local.connected;
-            it->second.user_profile = local.user_profile;
-            it->second.group_policy = local.group_policy;
-            it->second.propagatable = !local.group_policy && !is_enterprise_profile(local.xml);
-            it->second.last_observed_tick = std::max(it->second.last_observed_tick, local.observed_tick);
-            it->second.source_interfaces.insert(guid_text(local.interface_guid));
-            changed = changed || local_changed;
-        }
+        if (!merge_global_one(local, changed)) return false;
     }
     if (!changed) return true;
     for (const auto& [hash, profile] : global_profiles_) {
         if (!save_global_profile(profile)) return false;
     }
     return save_metadata();
+}
+
+// One Global entry per profile identity (name|ssid|auth|encryption|mode). A changed connection mode
+// or randomization flag produces a new byte-level hash, but it replaces the previous version of the
+// same identity instead of accumulating: the original never-delete rule let two guardians fighting
+// over connectionMode grow the store to ~70k files for a handful of SSIDs.
+bool WifiSyncManager::merge_global_one(const WifiProfileRecord& local, bool& changed) {
+    auto it = global_profiles_.find(local.hash);
+    if (it == global_profiles_.end()) {
+        WifiGlobalProfile global;
+        global.identity = stable_identity(local.name, local.xml);
+        global.name = local.name;
+        global.xml = local.xml;
+        global.hash = local.hash;
+        global.last_observed_tick = local.observed_tick;
+        global.connected_observed = local.connected;
+        global.user_profile = local.user_profile;
+        global.group_policy = local.group_policy;
+        // An 802.1X profile XML does not contain the current user's EAP credential blob.
+        // Replaying it from LocalSystem can therefore erase a working per-user setup and make
+        // Windows prompt for credentials. Archive enterprise XML, but leave its ownership to
+        // NetworkGuardian (or Windows) and never propagate it across interfaces.
+        global.propagatable = !local.group_policy && !is_enterprise_profile(local.xml);
+        global.source_interfaces.insert(guid_text(local.interface_guid));
+        global_profiles_.emplace(global.hash, std::move(global));
+        changed = true;
+        converge_identity(global_profiles_[global.hash]);
+        return true;
+    }
+
+    const bool local_changed = it->second.hash != local.hash;
+    it->second.xml = local.xml;
+    it->second.hash = local.hash;
+    it->second.connected_observed = local.connected;
+    it->second.user_profile = local.user_profile;
+    it->second.group_policy = local.group_policy;
+    it->second.propagatable = !local.group_policy && !is_enterprise_profile(local.xml);
+    it->second.last_observed_tick = std::max(it->second.last_observed_tick, local.observed_tick);
+    it->second.source_interfaces.insert(guid_text(local.interface_guid));
+    changed = changed || local_changed;
+    converge_identity(it->second);
+    return true;
+}
+
+// Drops every other Global entry sharing this identity, keeping the newest one. Older variants of
+// the same network carry no information the propagation master selection needs, and keeping them is
+// what previously grew the store without bound.
+bool WifiSyncManager::converge_identity(const WifiGlobalProfile& current) {
+    bool removed = false;
+    for (auto it = global_profiles_.begin(); it != global_profiles_.end();) {
+        if (it->first == current.hash || it->second.identity != current.identity) {
+            ++it;
+            continue;
+        }
+
+        std::error_code error;
+        std::filesystem::remove(profiles_dir_ / profile_filename(it->first), error);
+        remove_pending_for(it->first);
+        it = global_profiles_.erase(it);
+        removed = true;
+    }
+    if (removed) save_metadata();
+    return true;
+}
+
+size_t WifiSyncManager::compact_global() {
+    prune_tombstoned_global();
+    std::map<std::wstring, std::wstring> masters;
+    for (const auto& [hash, profile] : global_profiles_) {
+        auto it = masters.find(profile.identity);
+        if (it == masters.end()) {
+            masters.emplace(profile.identity, hash);
+            continue;
+        }
+        const auto& kept = global_profiles_[it->second];
+        const bool current_manual = kept.xml.find(L"<connectionMode>manual</connectionMode>") != std::wstring::npos;
+        const bool candidate_manual = profile.xml.find(L"<connectionMode>manual</connectionMode>") != std::wstring::npos;
+        if ((!current_manual && candidate_manual)
+            || (current_manual == candidate_manual
+                && ((!kept.connected_observed && profile.connected_observed)
+                    || (kept.connected_observed == profile.connected_observed
+                        && profile.last_observed_tick > kept.last_observed_tick)))) {
+            it->second = hash;
+        }
+    }
+
+    size_t removed = 0;
+    for (const auto& [identity, keepHash] : masters) {
+        for (auto it = global_profiles_.begin(); it != global_profiles_.end();) {
+            if (it->second.identity != identity || it->first == keepHash) {
+                ++it;
+                continue;
+            }
+
+            std::error_code error;
+            std::filesystem::remove(profiles_dir_ / profile_filename(it->first), error);
+            remove_pending_for(it->first);
+            it = global_profiles_.erase(it);
+            removed++;
+        }
+    }
+    if (removed > 0) save_metadata();
+    return removed;
 }
 
 bool WifiSyncManager::load_global() {

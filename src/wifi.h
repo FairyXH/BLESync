@@ -50,6 +50,7 @@ public:
     void mark_dirty();
     void tick(bool force_scan = false);
     WifiForgetResult forget_ssid(const std::wstring& ssid, bool global_only);
+    size_t compact_global();
     bool available() const;
     size_t global_profile_count() const;
     size_t tombstone_count() const;
@@ -59,6 +60,8 @@ private:
     bool discover_offline_profiles(std::vector<WifiProfileRecord>& profiles);
     bool read_profile_list(const GUID& interface_guid, WLAN_INTERFACE_STATE state, bool connected, std::vector<WifiProfileRecord>& profiles);
     bool merge_global(const std::vector<WifiProfileRecord>& local_profiles);
+    bool merge_global_one(const WifiProfileRecord& local, bool& changed);
+    bool converge_identity(const WifiGlobalProfile& current);
     bool load_global();
     bool save_global_profile(const WifiGlobalProfile& profile);
     bool save_metadata();

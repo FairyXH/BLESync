@@ -51,7 +51,11 @@ Wi-Fi XML 和 Bluetooth Keys 都受到 Storage 根目录递归 DACL 保护，仅
 3. 最近观察到的版本；
 4. 其余 Global 版本。
 
-未被选中的版本不从 Global 删除，并记录冲突数量。
+未被选中的版本不参与传播。Global 按 profile identity（name|ssid|auth|encryption|mode）收敛：
+同一 identity 只保留最新版本，旧变体（连接模式切换、随机化设置、观察时间戳等导致的字节差异）在
+`merge_global_one` 时立即删除。此前"永不删除"的规则让两个程序争夺 connectionMode 时把 Global 推到
+~6.8 万文件（实际 SSID 只有几个），已修正。`BLESync.exe --wifi-compact` 手动触发一次全量收敛：
+按 identity 分组、每组的传播母版优先（manual > connected > 最新），删除其余并更新 metadata。
 
 ## 启动和周期流程
 

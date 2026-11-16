@@ -1122,6 +1122,7 @@ int wmain(int argc, wchar_t** argv) {
                 << L"  BLESync.exe --status   显示 Bluetooth 服务和适配器状态\n"
                 << L"  BLESync.exe --capture 以当前权限捕获 Devices/Keys 快照\n"
                 << L"  BLESync.exe --wifi-prune 只处理 Wi-Fi 删除墓碑并退出（不扫描、不传播）\n"
+                << L"  BLESync.exe --wifi-compact 按 SSID 收敛 Global，删除同网络的历史变体并退出\n"
                 << L"  BLESync.exe --console 以前台模式运行服务工作线程\n\n"
                 << L"配置文件：BLESync.ini（必须与 EXE 位于同一目录）\n"
                 << L"服务名：BLESync\n"
@@ -1162,6 +1163,20 @@ int wmain(int argc, wchar_t** argv) {
             }
             std::wcout << L"Wi-Fi tombstones=" << manager.tombstone_count()
                        << L" global=" << manager.global_profile_count() << L"\n";
+            manager.shutdown();
+            return 0;
+        }
+        if (arg == L"--wifi-compact") {
+            const Config c = load_config();
+            WifiSyncManager manager;
+            if (!manager.initialize(c.storage, c.wifi_interval, c.log_sensitive_names, false, false)) {
+                return 1;
+            }
+            const auto before = manager.global_profile_count();
+            const auto removed = manager.compact_global();
+            std::wcout << L"Wi-Fi compact: before=" << before
+                       << L" removed=" << removed
+                       << L" after=" << manager.global_profile_count() << L"\n";
             manager.shutdown();
             return 0;
         }
