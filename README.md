@@ -1,19 +1,46 @@
-# BLESync
+<div align="center">
+<h1>BLESync</h1>
+<p>以 LocalSystem 运行的 Windows 蓝牙/Wi-Fi 配置持久化服务：跨系统共享配对状态，兼容冰点还原类磁盘保护</p>
+<img alt="C++" src="https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white"> <img alt="MinGW" src="https://img.shields.io/badge/Toolchain-MinGW--w64-8A2BE2"> <img alt="Service" src="https://img.shields.io/badge/Windows-LocalSystem%20Service-0078D6?logo=windows&logoColor=white"> <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-555"> <img alt="License" src="https://img.shields.io/badge/License-Not%20Provided-lightgrey">
+</div>
 
-BLESync 是一个以 Windows `LocalSystem` 权限运行的蓝牙状态持久化服务。它将经过筛选的 Bluetooth Port 注册表状态保存到非系统分区，目标是让使用同一物理蓝牙适配器的两个 Windows 安装之间共享配对状态，或者在冰点还原等硬盘保护环境下持久化保存蓝牙设备到解冻分区。
+<p align="center">
+🇨🇳 <a href="./README.md">简体中文</a> | 🇺🇸 <a href="./README.en.md">English</a>
+</p>
 
-## 当前实现范围
+## 目录
 
-当前实现同步以下两个注册表区域：
+- [简介](#简介)
+- [特性](#特性)
+- [环境要求](#环境要求)
+- [安装](#安装)
+- [快速开始](#快速开始)
+- [使用说明](#使用说明)
+- [工作原理](#工作原理)
+- [API 参考](#api-参考)
+- [配置](#配置)
+- [项目结构](#项目结构)
+- [常见问题](#常见问题)
+- [贡献](#贡献)
+- [许可证](#许可证)
+
+## 简介
+
+**BLESync** 是一个 Windows 服务，用 `LocalSystem` 权限读取经过筛选的蓝牙注册表状态，保存到非系统分区（或冰点还原的解冻分区），并在需要时写回。目标场景有两个：
+
+1. 同一物理蓝牙适配器被两个 Windows 安装共用时，共享配对记录与认证材料；
+2. 在冰点还原等硬盘保护环境下，把蓝牙配对状态持久化到不受保护的存储分区。
+
+当前实现同步两个注册表区域：
 
 ```text
 HKLM\SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters\Devices
 HKLM\SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters\Keys
 ```
 
-`Keys` 包含配对认证材料，服务必须以 `LocalSystem` 运行。程序不会把密钥写入日志，也不会修改原注册表权限。
+`Keys` 含配对认证材料，因此服务必须以 `LocalSystem` 运行。程序不会把密钥写入日志，也不会修改原注册表权限。
 
-以下区域不会被机械复制：
+以下 PnP/设备接口区域**不会被机械复制**：
 
 ```text
 HKLM\SYSTEM\CurrentControlSet\Enum\BTH
@@ -21,49 +48,188 @@ HKLM\SYSTEM\CurrentControlSet\Enum\BTHENUM
 HKLM\SYSTEM\CurrentControlSet\Control\DeviceClasses
 ```
 
-这些区域包含当前 Windows 安装生成的 PnP 实例、设备接口和驱动状态。盲目复制可能导致设备实例冲突。
+它们包含当前 Windows 安装生成的实例与驱动状态，盲目复制可能导致设备实例冲突。
 
-跨 Windows 恢复是否能让某个具体设备直接工作，取决于 Windows 版本、驱动、适配器地址和设备协议。必须先执行 `docs\BluetoothRegistryAnalysis.md` 中的差分实验。
+> [!WARNING]
+> 本服务会写入 `HKLM\SYSTEM` 下的蓝牙配对数据，并安装以 `LocalSystem` 自动启动的 Windows 服务。操作前请备份注册表与 Storage 目录；不要在共享或不受控的机器上运行。跨系统恢复是否成功取决于 Windows 版本、驱动、适配器地址与设备协议，必须先按 `docs/BluetoothRegistryAnalysis.md` 做差分实验。
 
-### 重要实现边界
+## 特性
 
-- `BLESync.exe` 无参数运行时会请求管理员权限，注册/更新 `BLESync` 服务并启动；服务实例通过 SCM 进入 `ServiceMain`。
-- `--capture` 是当前权限下的只读/写入测试入口。管理员上下文读取 `Keys` 可能被拒绝；正式服务以 `LocalSystem` 运行后才是有效的敏感分支验证路径。
-- Storage ACL 会递归应用到已有文件和目录，只允许 `SYSTEM` 与 `Administrators`。
-- 服务只在 Bluetooth 服务为 `RUNNING` 且 Bluetooth PnP 节点已启动时处理快照；`STOPPED`、`START_PENDING`、`STOP_PENDING`、适配器禁用或未知状态都不会强行启用或重启 Bluetooth。
-- 首次观察到本地状态时建立基线；稳定本地增加/删除优先发布到共享 Storage。共享 Storage 与当前本地状态冲突时保留本地状态并记录冲突，不静默覆盖用户操作。
-- 恢复使用 `InstanceId`、`SnapshotVersion`、SHA-256、原子替换以及有限恢复窗口；跨系统冲突的最终业务决策仍需在双系统实验中验证。
+| 模块 | 能力 |
+| --- | --- |
+| 蓝牙持久化 | `Devices` / `Keys` 递归快照、备份、SHA-256 校验、原子替换 |
+| 蓝牙镜像 | 首次建立基线；稳定本地增加/删除发布到 Storage；冲突保留本地并记录 |
+| 蓝牙恢复 | 仅在本地与 Storage 不一致且未建立基线的启动阶段恢复，有限验证窗口 |
+| Wi-Fi 同步 | 当前可见接口的 Profile 合并为 Global Union，并传播到所有可见接口 |
+| Wi-Fi 删除 | 命名管道即时忘记 + 墓碑兜底；`--wifi-prune` / `--wifi-compact` 手工收敛 |
+| 状态门控 | `bthserv` 处于 Pending 时等待；适配器未知/禁用时不恢复、不重启服务 |
+| 安全 | Storage 递归 ACL（SYSTEM / Administrators）；日志脱敏，不记录 Link Key |
+| 运维 | 服务失败自动重启（1/2/5 分钟）；单实例互斥；日志单份轮换 |
 
+## 环境要求
 
-需要 64 位 MinGW-w64，并确保 `g++` 在 `PATH` 中：
+| 项 | 要求 |
+| --- | --- |
+| 操作系统 | Windows 10 / 11（x64） |
+| 编译器 | 64 位 MinGW-w64，`g++` 在 `PATH` 中 |
+| 权限 | 安装/卸载/服务运行需要管理员；服务账户为 `LocalSystem` |
+| 存储 | 一个非系统分区目录作为 `StoragePath`（冰点还原场景需为解冻分区） |
+
+## 安装
+
+<details>
+<summary>展开构建与安装步骤</summary>
 
 ```bat
+:: 1. 构建（输出 build\BLESync.exe 与 build\BLESync.ini）
 build.bat
+
+:: 2. 以管理员身份安装并启动服务
+install.bat
+:: 等价：build\BLESync.exe --install
+
+:: 3. 卸载
+uninstall.bat
+:: 等价：build\BLESync.exe --uninstall
 ```
 
-输出文件：
+构建使用 MinGW `g++`，编译日志写入 `build\compile.log`。每次构建都会重新编译，避免误用旧 EXE。
+
+服务信息：
 
 ```text
-build\BLESync.exe
-build\BLESync.ini
+服务名：BLESync
+显示名：BLESync Bluetooth Persistence Service
+账户：LocalSystem
+启动方式：SERVICE_AUTO_START（非延迟）
+失败恢复：1 分钟、2 分钟、5 分钟后重启
 ```
 
-构建脚本使用 `--console=plain` 等 Gradle 选项不适用；本项目完全使用 MinGW `g++`，编译输出写入 `build\compile.log`。
+</details>
 
-## Wi-Fi 同步扩展
+## 快速开始
 
-BLESync 现已在同一个 `BLESync.exe` / `BLESync` Service 中增加 Wi-Fi Profile 同步。Bluetooth 和 Wi-Fi 共享 Service、配置、Storage、ACL、日志和调度，但业务状态独立：
+```bat
+:: 查看蓝牙服务与适配器状态
+build\BLESync.exe --status
 
-```text
-Bluetooth = Mirror（增加、修改、删除）
-Wi-Fi     = Global Union + Propagation（增加、修改；显式 tombstone 才删除）
+:: 以前台模式运行服务工作线程（调试用）
+build\BLESync.exe --console
+
+:: 以当前权限捕获一次 Devices/Keys 快照
+build\BLESync.exe --capture
+
+:: 只处理 Wi-Fi 删除墓碑后退出
+build\BLESync.exe --wifi-prune
+
+:: 按 SSID 收敛 Wi-Fi Global
+build\BLESync.exe --wifi-compact
 ```
 
-新增配置保持向后兼容：
+`BLESync.exe` 无参数运行时会请求管理员权限、注册/更新服务并启动。
+
+## 使用说明
+
+### 蓝牙：镜像而不是覆盖
+
+- 服务首次观察到本地状态时，把当前 `Devices` / `Keys` 作为基线发布到 Storage；
+- 稳定运行期间检测到**本地增加或删除**，把本地状态发布到 Storage（支持增加与删除镜像）；
+- 启动阶段若本地与 Storage 不一致且本进程尚未建立基线，才尝试恢复，并在恢复后重新读取验证；
+- Storage 与本地都稳定但不一致时，**保留本地并记录冲突**，不静默覆盖用户刚做的配对/删除。
+
+### Wi-Fi：Global Union + Propagation
+
+- 当前可见 WLAN Interface 的 Profile 合并为 Global Union；
+- 合并结果传播到所有当前可见 Interface；
+- 常规删除走 IPC（`\\.\pipe\BLESync-WifiForget`），立即删除 Global 副本与 pending；
+- 备选删除走墓碑文件，每轮扫描清理；
+- 适配器拔出后 Windows WLAN API 不允许操作已移除的 Interface GUID，BLESync 保留 Global XML，等接口重新出现再传播；
+- Wi-Fi 分支不调用 `netsh`，不重启 `WlanSvc`；只有显式墓碑才会调用 `WlanDeleteProfile`。
+
+> [!WARNING]
+> Wi-Fi Profile XML 可能包含本机保护的 `keyMaterial` 或企业认证信息。BLESync 不请求明文密钥、不把 XML/密钥写入日志；但 DPAPI、WPA3、802.1X/EAP 的跨 Windows 可用性必须实测，不能由 XML 文件存在推断。
+
+### 蓝牙设备可见性边界
+
+同步的是配对记录与认证材料，但 Windows 设置界面还依赖当前安装生成的 `Enum\BTH`、`Enum\BTHENUM`、`Control\DeviceClasses` 与 PnP 实例状态。本机实测出现过「BTHPORT 有两个设备目录，而 `Enum\BTHENUM` 没有对应实例，蓝牙 API 只能枚举到一个设备」的情况。因此：
+
+- 复制 `Devices/Keys` **不能保证**设备出现在设置界面或可连接；
+- BLESync 不复制 PnP/设备接口树、不伪造实例、不重启 `bthserv`；
+- 服务只请求一次安全的 Bluetooth PnP 重新枚举并记录实际可见数量；
+- 完整跨系统恢复仍需在目标 Windows 重新配对，或另行实现经验证的 PnP 重建方案。
+
+## 工作原理
+
+```mermaid
+graph TD
+    A[SCM 启动 BLESync] --> B[控制器/服务模式]
+    B --> C[配置与 Storage ACL]
+    B --> D[Bluetooth 分支]
+    B --> E[Wi-Fi 分支 WifiSyncManager]
+    D --> F[BTHPORT Devices/Keys 快照]
+    F --> G[BLESNAP2 + SHA-256 + 原子替换]
+    E --> H[WLAN Native API]
+    H --> I[Global XML / pending / tombstones]
+    E --> J[命名管道 BLESync-WifiForget]
+    G --> K[StoragePath]
+    I --> K
+```
+
+> 模块关系示意（experimental），以 `src/main.cpp`、`src/wifi.cpp` 为准。
+
+**注册表递归模型**
+
+快照树按 `Key { name, values[name] = {type, data}, children[name] }` 序列化，支持 `REG_SZ`、`REG_EXPAND_SZ`、`REG_BINARY`、`REG_DWORD`、`REG_QWORD`、`REG_MULTI_SZ` 等类型。写回时：
+
+- 快照存在的 value 用 `RegSetValueExW` 写入；
+- 快照不存在的 value 用 `RegDeleteValueW` 删除；
+- 存在的子键递归处理，不存在的子键用 `RegDeleteTreeW` 删除。
+
+该逻辑只允许用于批准的 BTHPORT 分支。
+
+**快照与完整性**
+
+- 文件头为 `BLESNAP2`，`FormatVersion=2`，后接递归键树；
+- 写入：`.tmp` → `FlushFileBuffers` → 保留 `.backup` → `MoveFileExW` 原子替换；
+- 载荷用 Windows CNG `BCrypt*` 计算 SHA-256，`state\metadata.ini` 记录 `Hash` / `Bytes` / `UpdatedTick`；
+- 读取时重新计算摘要，格式损坏或无法计算则拒绝使用。
+
+**状态门控**
+
+- `bthserv` 为 `START_PENDING` / `STOP_PENDING` 时等待；
+- 适配器未知、禁用或 Radio 状态无法确认时：不恢复、不启动蓝牙、不重启 `bthserv`；
+- 每 250ms 检查适配器 PnP 状态边沿，`disabled → enabled` 时立即触发一次同步，不等完整扫描周期；
+- 并发写 Storage 使用 `Global\BLESync.StorageLock`，最多等 2 秒，超时安全退出本轮。
+
+## API 参考
+
+对外接口是 **CLI 子命令**、**命名管道 IPC** 与**文件布局协议**。完整参数、消息格式与退出语义见 [`docs/API.md`](./docs/API.md)。
+
+| 接口 | 类型 | 说明 |
+| --- | --- | --- |
+| `--install` / `--uninstall` | CLI | 安装/卸载服务，需要管理员 |
+| `--status` | CLI | 输出 Bluetooth 服务与适配器状态 |
+| `--capture` | CLI | 当前权限捕获一次快照 |
+| `--console` | CLI | 前台运行服务工作线程 |
+| `--wifi-prune` | CLI | 只处理墓碑后退出 |
+| `--wifi-compact` | CLI | 按 SSID 收敛 Global 后退出 |
+| `\\.\pipe\BLESync-WifiForget` | IPC | `forget\t<SSID UTF-8>`，回执 `OK global=<n>` / `ERR` |
+
+## 配置
+
+`BLESync.ini` 必须与 EXE 同目录，程序不依赖当前工作目录。
 
 ```ini
 [BLESync]
+StoragePath=D:\BLESyncData
+ScanInterval=5
+LogLevel=INFO
 LogSensitiveNames=false
+
+[Bluetooth]
+Enabled=true
+SyncOnServiceStart=true
+SyncOnBluetoothEnable=true
 
 [WiFi]
 Enabled=true
@@ -72,217 +238,96 @@ SyncOnServiceStart=true
 SyncOnWiFiEnable=true
 ```
 
-Wi-Fi 数据保存于：
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `[BLESync] StoragePath` | `BLESyncData`（EXE 目录） | 快照、Wi-Fi 数据与日志根目录 |
+| `[BLESync] ScanInterval` | `5` | 扫描间隔秒，最小 1 |
+| `[BLESync] LogLevel` | `INFO` | 日志级别 |
+| `[BLESync] LogSensitiveNames` | `false` | 是否记录 Wi-Fi SSID/Profile 名 |
+| `[Bluetooth] Enabled` | `true` | 蓝牙模块总开关 |
+| `[Bluetooth] SyncOnServiceStart` | `true` | 服务启动时同步蓝牙 |
+| `[Bluetooth] SyncOnBluetoothEnable` | `true` | 适配器启用边沿时同步 |
+| `[WiFi] Enabled` | `true` | Wi-Fi 同步总开关 |
+| `[WiFi] ScanInterval` | `5` | Wi-Fi fallback 扫描秒 |
+| `[WiFi] SyncOnServiceStart` | `true` | 启动时执行 Wi-Fi 扫描/传播 |
+| `[WiFi] SyncOnWiFiEnable` | `true` | Wi-Fi 通知后同步 |
+
+存储布局：
 
 ```text
-StoragePath\wifi\profiles\<sha256>.xml
-StoragePath\wifi\pending\
-StoragePath\wifi\tombstones\<sha256>.tombstone
-```
-
-Wi-Fi 使用 `WlanOpenHandle`、`WlanEnumInterfaces`、`WlanGetProfileList`、`WlanGetProfile`、`WlanSetProfile` 和 `WlanRegisterNotification`。不使用 `netsh` 作为核心同步机制，不重启 `WlanSvc`。只有显式删除墓碑会让它调用 `WlanDeleteProfile`。
-
-当前可见 WLAN Interface 的 Profile 会合并到 Global Union，并传播到所有当前可见 WLAN Interface。适配器拔出后，Windows WLAN API 不允许继续对已移除 Interface GUID 操作；BLESync 保留 Global XML，待接口未来重新出现后再次传播。
-
-**删除协调：** 常规路径是 IPC——`\\.\pipe\BLESync-WifiForget`（仅 SYSTEM/Administrators 可连接），
-消息 `forget\t<SSID UTF-8>`，回执 `OK global=<n>` 或 `ERR`；收到后立即删除 Global 副本与 pending，
-不等扫描周期。备选路径是墓碑 `wifi\tombstones\<sha256>.tombstone`（内容可带 `ssid_hex=<UTF-8 hex>`
-与 `expires=<unix 秒>`）：每轮读取，删除对应 Global XML/pending，并从所有当前接口先重写同 XML 再
-`WlanDeleteProfile` 清除同 hash 或同 SSID 的 profile；合并和传播都会跳过墓碑 hash/SSID。墓碑同时
-清理“XML 已删、注册表还在”的幽灵项。NetworkGuardian 常规忘记走 IPC、删除前后各清一次；
-只有 IPC 不可用时才写 10 分钟兜底墓碑。
-`BLESync.exe --wifi-prune` 只执行墓碑清理后退出，不扫描、不传播，可用于测试或服务停止后的手工收敛。
-`BLESync.exe --wifi-compact` 按 SSID 身份收敛 Global：同一网络只保留传播母版（manual 优先），
-删除历史变体并更新 metadata；运行中的服务在每次合并时也会自动做同样的收敛。
-
-详细边界见：
-
-- `docs\WifiProfileAnalysis.md`
-- `docs\WifiSyncDesign.md`
-
-Wi-Fi Profile XML 可能包含本机保护的 `keyMaterial` 或企业认证信息。BLESync 不请求 plaintext key、不把 XML/密钥写入日志。DPAPI、WPA3、802.1X/EAP 跨 Windows 可用性必须通过双系统实测，不能由 XML 文件存在性推断。
-
-## 命令行帮助
-
-```text
-BLESync.exe --help
-BLESync.exe -h
-BLESync.exe /?
-BLESync.exe /h
-```
-
-帮助输出、状态输出、错误提示和服务日志使用简体中文；参数名保持英文以兼容脚本。
-
-
-使用管理员命令提示符运行：
-
-```bat
-install.bat
-uninstall.bat
-```
-
-也可以直接调用：
-
-```text
-BLESync.exe --install
-BLESync.exe --uninstall
-BLESync.exe --capture
-BLESync.exe --status
-BLESync.exe --console
-```
-
-服务信息：
-
-```text
-服务名：BLESync
-显示名：BLESync Bluetooth Persistence Service
-账户：LocalSystem
-启动方式：自动启动
-```
-
-安装会配置服务失败后的自动重启，并使用逐次增加的重启延迟，避免逻辑错误造成快速重启循环。
-
-## 配置文件
-
-`BLESync.ini` 必须位于 EXE 同目录，程序不依赖当前工作目录：
-
-```ini
-[BLESync]
-StoragePath=D:\BLESyncData
-ScanInterval=5
-LogLevel=INFO
-```
-
-`ScanInterval` 最小值为 1 秒。Storage 目录不存在时由服务创建。配置或目录初始化失败时，服务停止同步，不会强制启动或重启蓝牙服务。
-
-| `StoragePath` | `D:\BLESyncData` | 蓝牙快照和日志目录 |
-| `ScanInterval` | `5` | 扫描间隔，单位为秒，最小 1 秒 |
-| `LogSensitiveNames` | `false` | 默认不记录 Wi-Fi SSID/Profile 名称 |
-| `[Bluetooth] Enabled` | `true` | 保留并显式控制原 Bluetooth 模块 |
-| `[WiFi] Enabled` | `true` | 启用 Wi-Fi Global Union + Propagation |
-| `[WiFi] ScanInterval` | `5` | Wi-Fi fallback 扫描周期，秒 |
-| `[WiFi] SyncOnServiceStart` | `true` | 服务启动时执行 Wi-Fi 扫描/传播 |
-| `[WiFi] SyncOnWiFiEnable` | `true` | Wi-Fi 状态通知后执行同步 |
-
-
-默认结构：
-
-```text
-D:\BLESyncData\
-├─ registry\
+<StoragePath>/
+├─ registry/
 │  ├─ devices.regdata
 │  ├─ devices.regdata.backup
 │  ├─ keys.regdata
 │  └─ keys.regdata.backup
-├─ state\
+├─ state/
 │  └─ metadata.ini
-├─ logs\
-│  └─ BLESync.log
-│     BLESync.log.previous
+├─ wifi/
+│  ├─ profiles/<sha256>.xml
+│  ├─ pending/
+│  └─ tombstones/<sha256>.tombstone
+└─ logs/
+   ├─ BLESync.log
+   └─ BLESync.log.previous
 ```
 
-快照使用自定义二进制格式，带版本标记 `BLESNAP2`。写入过程为：临时文件、`FlushFileBuffers`、备份旧文件、原子替换。快照内容使用 Windows CNG `SHA-256` 计算摘要，元数据记录摘要和大小。
+Storage ACL 递归应用：`SYSTEM` 与 `BUILTIN\Administrators` 完全控制；普通用户不可读取。
 
-## 同步策略
-
-- 蓝牙服务处于 `START_PENDING` 或 `STOP_PENDING` 时等待。
-- 无法确认蓝牙适配器或 Radio 状态时不恢复、不强制打开蓝牙、不重启 `bthserv`。
-- 服务首次运行且没有有效持久化快照时，把当前本地状态作为基线。
-- `BTHPORT\Parameters\Devices/Keys` 快照校验成功且本地已一致时不会重复写入。
-- `Enum\BTH` / `Enum\BTHENUM` 没有对应设备实例时，即使 BTHPORT 数据存在，也只能报告“配对数据已持久化”，不能报告“设备已在设置界面恢复”。
-- 稳定运行期间检测到本地增加或删除时，把当前本地状态发布到 Storage，因此支持增加和删除镜像。
-- 当 Storage 与本地状态冲突时，当前策略保留稳定本地状态并记录冲突，不静默覆盖用户刚刚执行的配对或删除操作。
-- 使用全局命名互斥体保护共享 Storage，并设置 2 秒超时；超时后安全退出当前工作线程，不无限等待。
-- 正常运行期间绝不周期性 stop/start `bthserv`。
-
-## 详细日志
-
-- `BLESync.log` 是当前服务进程日志；新进程启动时旧文件移动为 `BLESync.log.previous`。
-- `BLESync.log.previous` 最多保留一份，下一次新进程启动会覆盖它。
-- 日志写入调用 `FlushFileBuffers`，避免进程异常退出时丢失最后记录。
-- 蓝牙状态边沿和注册表通知用于缩短用户 OFF→ON 后的同步等待，不调用 `bthserv` 重启。
-
-服务会记录但不会记录 Link Key 原文：
-- Registry 子键增加、删除。
-- Registry value 增加、删除、修改。
-- value 类型和字节长度；不会写入敏感二进制内容。
-- 从 Storage 恢复时向系统写入的 Devices/Keys 设置值、删除值、访问键和删除键数量。
-- 恢复完成后的重新读取验证结果。
-- 本地和持久化状态冲突时的两份设备列表摘要。
-
-
-
-Storage ACL 限制为：
+## 项目结构
 
 ```text
-NT AUTHORITY\SYSTEM：完全控制
-BUILTIN\Administrators：完全控制
+BLESync/
+├── src/
+│   ├── main.cpp        # 服务、注册表、快照、控制器、IPC
+│   ├── security.cpp    # Storage ACL 与安全辅助
+│   └── wifi.cpp/.h     # WifiSyncManager 与 WLAN Native API
+├── tests/
+│   ├── run_static_tests.ps1
+│   └── TEST_PLAN.md
+├── docs/
+│   ├── BluetoothRegistryAnalysis.md
+│   ├── WifiProfileAnalysis.md
+│   └── WifiSyncDesign.md
+├── BLESync.ini
+├── build.bat
+├── install.bat
+└── uninstall.bat
 ```
 
-普通用户不能读取 Storage。Link Key 和其他敏感二进制数据不会进入日志。不要把 StoragePath 配置到普通用户共享目录。
+## 常见问题
 
-## 蓝牙设备可见性边界
+**Q：服务启动后没有同步？**
+查看 `<StoragePath>\logs\BLESync.log`，并用 `sc.exe queryex BLESync` 检查状态。`bthserv` 处于 Pending 或适配器禁用时服务会等待。
 
-当前同步对象是：
+**Q：`--capture` 读取 `Keys` 失败？**
+管理员上下文也可能被拒绝；真正的敏感分支需要服务以 `LocalSystem` 运行。不要通过放宽注册表权限来绕过。
 
-```text
-BTHPORT\Parameters\Devices
-BTHPORT\Parameters\Keys
-```
+**Q：复制了 `Devices/Keys`，设备却没出现在设置里？**
+这是已知边界：Windows 还依赖 `Enum\BTHENUM` 等 PnP 数据。请在目标系统重新配对，或参考 `docs/BluetoothRegistryAnalysis.md` 做差分实验。
 
-这些数据代表配对记录和认证材料，但 Windows 设置界面还依赖当前安装生成的：
+**Q：删除 Wi-Fi 后又被同步回来？**
+常规删除应走 IPC；若 IPC 不可用，墓碑有 10 分钟兜底有效窗口。可用 `--wifi-prune` 手工收敛。
 
-```text
-Enum\BTH
-Enum\BTHENUM
-Control\DeviceClasses
-Device Container / PnP instance state
-```
+**Q：Storage 冲突会覆盖我本地的配对吗？**
+不会。当前策略保留稳定本地状态并记录冲突。
 
-本机实测：BTHPORT 中存在两个设备目录，而 `Enum\BTHENUM` 没有对应设备实例，Windows Bluetooth API 只能枚举到一个设备。因此复制 `Devices/Keys` 不能保证设备在设置界面出现，也不能保证可连接。
+**Q：快照损坏怎么办？**
+服务会保留当前注册表并拒绝导入未知快照；不要手工导入来源不明的 Registry 文件。
 
-BLESync 不直接复制这些 PnP/设备接口树，也不伪造设备实例，不调用设备重启或 `bthserv` 重启。服务只会请求一次安全的 Bluetooth PnP 重新枚举并记录实际可见数量。完整跨系统恢复必须在目标 Windows 上重新配对，或另行实现经过验证的 PnP/设备容器重建方案。
+## 贡献
 
+1. 修改注册表写回逻辑必须限定在批准的 BTHPORT 分支；
+2. 新增日志字段时保持脱敏：不输出 Link Key、Wi-Fi 密钥或连续长十六进制密文；
+3. 提交前运行：
 
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File tests\run_static_tests.ps1
+   build.bat
+   ```
 
-Wi-Fi 正常运行期间“本地删除不删除 Global，后续可能重新传播”是本项目的明确设计，不是 Windows API 的默认行为。当前 Windows WLAN Native API 只能对当前存在的 Interface GUID 写入 Profile；离线适配器只保留历史 Profile 贡献，重新插入后重新枚举并传播。
+4. 动态验证需要管理员权限与可控的双系统实验环境，未验证项不要写成已通过。
 
-当前主机已实际观察到 `Wlansvc\Profiles\Interfaces` 下多个历史 Interface 目录。BLESync 会在只读模式下发现这些 XML 并并入 Global，但不会直接修改 `Wlansvc` 私有文件。
+## 许可证
 
-## 测试
-
-静态测试：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File tests\run_static_tests.ps1
-```
-
-动态验证需要管理员权限。当前系统已验证过服务注册、LocalSystem 运行、自动启动（非延迟）、Storage ACL、Devices/Keys 快照生成、日志轮换和 Bluetooth PnP 重新枚举请求。真实的“配对新设备、删除设备、重启 Windows、第二系统恢复”仍需要可控的双系统蓝牙实验环境。
-
-## 完成度与未验证边界
-
-已在当前 Windows 主机实际验证：
-
-- MinGW-w64 `g++` 构建成功。
-- CLI 帮助、状态、未知参数和有限超时运行。
-- 服务启动类型为 `SERVICE_AUTO_START`，不使用延迟自动启动。
-- 服务 `RUNNING`、`LocalSystem`、绝对 EXE 路径、自动启动（非延迟）。
-- Service Recovery 配置入口已实现。
-- Storage 目录、递归 ACL、快照、备份、SHA-256 元数据和 InstanceId。
-- 当前机器的 `Devices`/`Keys` 在 LocalSystem 服务上下文中的读取与恢复验证。
-- 日志未包含 Link Key 明文或连续长十六进制密文。
-
-尚未在本机完成、不能伪称完成：
-
-- 受控的新设备配对前后差分实验。
-- 受控的设备删除前后差分实验。
-- 蓝牙设置 OFF/ON 的完整状态转换实验。
-- Windows 重启后的恢复验收。
-- 第二个 Windows 安装共享同一 Storage 的端到端验收。
-- Process Monitor 对真实 Registry 写入时序的采集。
-## 故障排查
-- 查看 `StoragePath\logs\BLESync.log`。
-- 使用 `sc.exe queryex BLESync` 检查服务状态。
-- 如果 `Keys` 读取失败，确认服务实际账户是 `LocalSystem`，不要放宽注册表权限。
-- 如果快照损坏，服务应保留当前 Registry，不要手工导入未知 Registry 文件。
-- 如果服务快速退出，检查 Windows 事件查看器中的 `Application Error` 和 `Service Control Manager` 事件。
+本仓库**未提供 LICENSE 文件**。在补充许可证前，默认保留所有权利。
